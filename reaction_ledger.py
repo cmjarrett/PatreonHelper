@@ -34,8 +34,12 @@ MEDIA = rr.VIDEO | {".m4a", ".mp3", ".opus"}
 # a post id in a Patreon URL: /posts/123456, /posts/some-title-123456 or /<creator>/posts/some-title-123456
 POST_URL_ID = re.compile(r"patreon\.com/(?:[^\s/?#]+/)?posts/(?:[^\s/?#]*?-)?(\d+)(?=[\s/?#]|$)")
 ARCHIVE_LINE = re.compile(r"^(patreon|youtube|vimeo)\s+(\S+)$", re.I)
-BARE_ID = re.compile(r"^\d{5,}$")
+BARE_ID = re.compile(r"^\d{5,}$")                       # a line that is only a number of 5+ digits (origin not recorded)
 FILE_ID = re.compile(r"\[([^\[\]]+)\]$")                # the "[id]" yt-dlp puts at the end of the file name
+YOUTUBE_ID = re.compile(r"[\w-]{11}")                   # YouTube video ids are 11 letters, digits, "-" or "_"
+
+NEVER_HEADER = ("# Never download these. One per line: Creator | Show   "
+                "(Creator | * = the whole creator, * | Show = from everyone)\n")
 
 
 # ======================================================================================================
@@ -47,7 +51,10 @@ def read_archive(path):
     path = Path(path)
     if not path.exists():
         return set()
-    return {line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()}
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    stripped = (line.strip() for line in text.splitlines())
+    return {line for line in stripped if line}
 
 
 def fetched_post_ids(path):
@@ -62,9 +69,12 @@ def add_to_archive(path, lines):
     existing = read_archive(path)
     new_lines = sorted(set(lines) - existing)
     if new_lines:
-        needs_newline = path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
+        # A record whose last line has no newline yet: start the new lines on a line of their own.
+        has_content = path.exists() and path.stat().st_size
+        needs_newline = has_content and not path.read_bytes().endswith(b"\n")
+        separator = "\n" if needs_newline else ""
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(("\n" if needs_newline else "") + "".join(line + "\n" for line in new_lines))
+            fh.write(separator + "".join(line + "\n" for line in new_lines))
     return len(new_lines)
 
 
@@ -81,7 +91,7 @@ def ids_in_folder(folder):
         file_id = match.group(1)
         if file_id.isdigit():                              # Patreon post ids are plain numbers
             lines.add(f"patreon {file_id}")
-        elif re.fullmatch(r"[\w-]{11}", file_id):          # a post that embeds a YouTube video
+        elif YOUTUBE_ID.fullmatch(file_id):                # a post that embeds a YouTube video
             lines.add(f"youtube {file_id}")
     return lines
 
@@ -130,16 +140,80 @@ def never_keys_for(path, creator):
 
 
 def write_never(path, entries):
+    """Rewrite the never-keep list: its one-line header, then one "Creator | Show" per line."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = "# Never download these. One per line: Creator | Show   (Creator | * = the whole creator, * | Show = from everyone)\n"
     body = "".join(f"{creator} | {show}\n" for creator, show in entries)
-    path.write_text(header + body, encoding="utf-8")
+    path.write_text(NEVER_HEADER + body, encoding="utf-8")
+
+
+def is_same_entry(entry, creator, show):
+    """Whether a never-keep entry names this creator and show: as written, or the same after rr.key()."""
+    entry_creator, entry_show = entry
+    same_keys = rr.key(entry_creator) == rr.key(creator) and rr.key(entry_show) == rr.key(show)
+    return same_keys or entry == (creator, show)
 
 
 # ======================================================================================================
 # Command line
 # ======================================================================================================
+
+def seed_command(args):
+    """`seed`: add the posts found in the inbox folders and id files to the record (or count them)."""
+    if not args.inbox and not args.ids_from:
+        sys.exit("give --inbox <folder> and/or --ids-from <file>")
+
+    lines = set()
+    for folder in args.inbox:
+        found = ids_in_folder(folder)
+        print(f"{folder}: {len(found)} finished downloads with an id in the name")
+        lines |= found
+    for file in args.ids_from:
+        found = ids_in_text(file)
+        print(f"{file}: {len(found)} posts")
+        lines |= found
+
+    if args.dry_run:
+        new = len(lines - read_archive(args.archive))
+        print(f"dry run: {new} would be added to {args.archive} ({len(lines) - new} are in it already)")
+    else:
+        added = add_to_archive(args.archive, lines)
+        print(f"added {added} to {args.archive} ({len(lines) - added} were in it already)")
+
+
+def never_command(args):
+    """`never`: add the entry to the never-keep list, or take it out with --remove."""
+    entries = read_never(args.file)
+    same = [entry for entry in entries if is_same_entry(entry, args.creator, args.show)]
+    label = f"{args.creator} | {args.show}"
+
+    if args.remove:
+        if not same:
+            sys.exit(f"not in {args.file}: {label}")
+        write_never(args.file, [entry for entry in entries if entry not in same])
+        print(f"removed from {args.file}: {label}")
+    elif same:
+        print(f"already in {args.file}: {label}")
+    else:
+        write_never(args.file, entries + [(args.creator, args.show)])
+        print(f"added to {args.file}: {label}")
+
+
+def status_command(args):
+    """`status`: how many record lines per site, and every never-keep entry."""
+    record = read_archive(args.archive)
+    by_site = {}
+    for line in record:
+        site = line.split()[0]
+        by_site[site] = by_site.get(site, 0) + 1
+    sites = ", ".join(f"{site} {count}" for site, count in sorted(by_site.items())) or "empty"
+    print(f"download record {args.archive}: {len(record)} entries ({sites})")
+
+    entries = read_never(args.file)
+    print(f"never-keep list {args.file}: {len(entries)} entries")
+    for creator, show in entries:
+        print(f"   {creator} | {show}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -165,54 +239,8 @@ def main():
     status.add_argument("--file", default=DEFAULT_NEVER)
 
     args = parser.parse_args()
-
-    if args.command == "seed":
-        if not args.inbox and not args.ids_from:
-            sys.exit("give --inbox <folder> and/or --ids-from <file>")
-        lines = set()
-        for folder in args.inbox:
-            found = ids_in_folder(folder)
-            print(f"{folder}: {len(found)} finished downloads with an id in the name")
-            lines |= found
-        for file in args.ids_from:
-            found = ids_in_text(file)
-            print(f"{file}: {len(found)} posts")
-            lines |= found
-        if args.dry_run:
-            new = len(lines - read_archive(args.archive))
-            print(f"dry run: {new} would be added to {args.archive} ({len(lines) - new} are in it already)")
-        else:
-            added = add_to_archive(args.archive, lines)
-            print(f"added {added} to {args.archive} ({len(lines) - added} were in it already)")
-
-    elif args.command == "never":
-        entries = read_never(args.file)
-        same = [e for e in entries if rr.key(e[0]) == rr.key(args.creator) and rr.key(e[1]) == rr.key(args.show)
-                or e == (args.creator, args.show)]
-        label = f"{args.creator} | {args.show}"
-        if args.remove:
-            if not same:
-                sys.exit(f"not in {args.file}: {label}")
-            write_never(args.file, [e for e in entries if e not in same])
-            print(f"removed from {args.file}: {label}")
-        elif same:
-            print(f"already in {args.file}: {label}")
-        else:
-            write_never(args.file, entries + [(args.creator, args.show)])
-            print(f"added to {args.file}: {label}")
-
-    elif args.command == "status":
-        record = read_archive(args.archive)
-        by_site = {}
-        for line in record:
-            site = line.split()[0]
-            by_site[site] = by_site.get(site, 0) + 1
-        sites = ", ".join(f"{site} {count}" for site, count in sorted(by_site.items())) or "empty"
-        print(f"download record {args.archive}: {len(record)} entries ({sites})")
-        entries = read_never(args.file)
-        print(f"never-keep list {args.file}: {len(entries)} entries")
-        for creator, show in entries:
-            print(f"   {creator} | {show}")
+    commands = {"seed": seed_command, "never": never_command, "status": status_command}
+    commands[args.command](args)
 
 
 if __name__ == "__main__":
