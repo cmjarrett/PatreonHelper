@@ -45,7 +45,12 @@ $shell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh.exe' } else
 $script = Join-Path $PSScriptRoot 'Sync-Reactions.ps1'
 function Quote([string] $value) { '"' + $value + '"' }
 
-$arguments = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', (Quote $script), '-Config', (Quote $Config), '-Root', (Quote $Root))
+$arguments = @(
+    '-NoProfile', '-WindowStyle', 'Hidden',
+    '-File', (Quote $script),
+    '-Config', (Quote $Config),
+    '-Root', (Quote $Root)
+)
 if ($Aliases) { $arguments += @('-Aliases', (Quote $Aliases)) }
 if ($Inbox) { $arguments += @('-Inbox', (Quote $Inbox)) }
 if ($Archive) { $arguments += @('-Archive', (Quote $Archive)) }
@@ -61,10 +66,11 @@ Write-Host "command:  $shell $argumentLine"
 if ($Preview) { Write-Host '(preview: nothing registered)'; return }
 
 # ---- 2. register it ----
+$maxRunHours = 20      # Windows stops a run still going after this long (origin not recorded)
 $action = New-ScheduledTaskAction -Execute $shell -Argument $argumentLine -WorkingDirectory $PSScriptRoot
 $trigger = New-ScheduledTaskTrigger -Daily -DaysInterval $DaysInterval -At $startTime
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 20) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    -ExecutionTimeLimit (New-TimeSpan -Hours $maxRunHours) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-Host "registered. Run it once now with:  Start-ScheduledTask -TaskName '$TaskName'"

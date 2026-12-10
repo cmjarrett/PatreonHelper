@@ -52,7 +52,8 @@ if (-not (Test-Path -LiteralPath $Root)) { throw "library root not reachable: $R
 # ---- 1. log and lock ----
 $logDir = Join-Path $StateDir 'logs'
 New-Item -ItemType Directory -Force -Path $StateDir, $logDir | Out-Null
-$log = Join-Path $logDir ("sync-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$log = Join-Path $logDir "sync-$stamp.log"
 function Say([string] $text) {
     Write-Host $text
     Add-Content -LiteralPath $log -Value $text -Encoding utf8
@@ -95,12 +96,22 @@ try {
     foreach ($item in $todo) {
         # two lists per creator: the new posts, and (with -RefetchMajorityHeld) the ones to fetch again.
         # The second goes past the download record, which would otherwise skip every post in it.
-        $runs = @(@{ List = $item.list; Count = [int]$item.count; What = 'posts to download'; IgnoreRecord = $false })
+        $newPosts = @{
+            List         = $item.list
+            Count        = [int]$item.count
+            What         = 'posts to download'
+            IgnoreRecord = $false
+        }
+        $runs = @($newPosts)
         $refetchCount = 0
         if ($RefetchMajorityHeld) {
             $refetchCount = [int]$item.refetch_count
-            $runs += @{ List = $item.refetch_list; Count = $refetchCount; IgnoreRecord = $true
-                        What = "posts to fetch again (shows held $HeldPercent% or more)" }
+            $runs += @{
+                List         = $item.refetch_list
+                Count        = $refetchCount
+                IgnoreRecord = $true
+                What         = "posts to fetch again (shows held $HeldPercent% or more)"
+            }
         }
 
         $state = 'nothing new'
@@ -108,12 +119,18 @@ try {
             if ($run.Count -eq 0) { continue }
             if ($ReportOnly) { $state = 'report only'; continue }
             Say "`n== $($item.creator): $($run.Count) $($run.What)"
-            $dlArgs = @{ Creator = $item.creator; ListFile = $run.List; Inbox = $Inbox; Archive = $Archive; Browser = $Browser }
-            if ($MaxDownloads -gt 0) { $dlArgs.MaxDownloads = $MaxDownloads }
-            if ($run.IgnoreRecord) { $dlArgs.IgnoreRecord = $true }
+            $downloadArgs = @{
+                Creator  = $item.creator
+                ListFile = $run.List
+                Inbox    = $Inbox
+                Archive  = $Archive
+                Browser  = $Browser
+            }
+            if ($MaxDownloads -gt 0) { $downloadArgs.MaxDownloads = $MaxDownloads }
+            if ($run.IgnoreRecord) { $downloadArgs.IgnoreRecord = $true }
             try {
                 $ErrorActionPreference = 'Continue'     # yt-dlp reports posts it can't open on stderr and goes on
-                & $Downloader @dlArgs *>&1 | ForEach-Object { Say "$_" }
+                & $Downloader @downloadArgs *>&1 | ForEach-Object { Say "$_" }
                 if ($state -ne 'failed') { $state = 'download run' }
             }
             catch {
@@ -122,12 +139,18 @@ try {
             }
             finally { $ErrorActionPreference = 'Stop' }
         }
-        $summary += [pscustomobject]@{ Creator = $item.creator; ToDownload = $item.count; ToRefetch = $refetchCount; Result = $state }
+        $summary += [pscustomobject]@{
+            Creator    = $item.creator
+            ToDownload = $item.count
+            ToRefetch  = $refetchCount
+            Result     = $state
+        }
     }
 
     # ---- 4. summary ----
     Say "`n== Summary"
-    ($summary | Format-Table -AutoSize | Out-String).Trim() -split "`r?`n" | ForEach-Object { Say $_ }
+    $table = ($summary | Format-Table -AutoSize | Out-String).Trim()
+    $table -split "`r?`n" | ForEach-Object { Say $_ }
     Say "`nDownloads are in $Inbox and stay there. File what you keep with reaction_rename.py; delete the rest."
     Say "log: $log"
 }
